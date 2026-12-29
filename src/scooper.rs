@@ -2339,13 +2339,19 @@ impl Scooper {
                         reason.clone(),
                         diag.order_inputs().iter().map(|i| i.to_string()).collect(),
                     );
-                    return false;
+                    // The orders behind it are still waiting: run again now
+                    // rather than at the next event. A route made only of
+                    // conversion legs names no order here, so nothing was
+                    // quarantined and another cycle would fail the same way.
+                    return !diag.order_inputs().is_empty();
                 }
 
                 let reason = quarantine_reason.expect("either eval_bug or quarantine reason set");
                 // Quarantine the offending order(s): they're truly structurally
                 // unsound (build error) or too big to ever fit alone (over budget).
                 let bad_inputs = diag.order_inputs();
+                // As above: the rest of the queue gets its turn right away.
+                let run_again = !bad_inputs.is_empty();
                 self.metrics.record_failure_event(
                     "build",
                     "",
@@ -2367,7 +2373,7 @@ impl Scooper {
                     n_candidates = checkpoints.len(),
                     reason, "no valid batch size found within limits"
                 );
-                return false;
+                return run_again;
             }
         };
 
@@ -4115,5 +4121,143 @@ mod reject_dump_tests {
         prune_dumps(&prefix, 20);
         assert!(std::path::Path::new(&format!("{prefix}aa.cbor")).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+    use crate::bigint::BigInt;
+    use crate::sundaev4::SundaeV4Order;
+    use crate::sundaev4::test_harness::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A cardano-submit-api that accepts everything.
+    async fn accepting_submit_api() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/submit/tx", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0u8; 65_536];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\ncontent-length: 4\r\n\
+                          connection: close\r\n\r\n\"ok\"",
+                    )
+                    .await;
+            }
+        });
+        url
+    }
+
+    async fn scooper_with_orders(orders: Vec<Arc<SundaeV4Order>>) -> Scooper {
+        let mut env = TestEnv::from_blueprint_file(PREVIEW_FIXTURE);
+        env.exec.submit_url = accepting_submit_api().await;
+        let pool = make_pool(
+            &env,
+            0xAA,
+            token_a(),
+            1_000_000_000,
+            token_b(),
+            1_000_000_000,
+        );
+
+        let mut history = SundaeV4HistoricalState::new();
+        let state = history.update_slot(1000).unwrap();
+        state.tip_slot = 1000;
+        state.pools.insert(pool.pool_datum.identifier.clone(), pool);
+        state.orders = orders;
+        state.settings = Some(Arc::new(make_settings(&env, &env.scooper_keyhash())));
+        state.order_configs = env.order_configs.clone();
+        state.fee_settings = Some(Arc::new(fee_settings_node()));
+        state.ref_utxo_outputs = env.ref_utxo_outputs.clone();
+        for (input, value) in [(env.collateral_utxo.clone(), env.collateral_value.clone())]
+            .into_iter()
+            .chain(env.funding)
+        {
+            state.wallet_utxos.insert(TransactionInput(input), value);
+        }
+
+        let (_, event_rx) = tokio::sync::broadcast::channel(1);
+        Scooper::new(
+            None,
+            event_rx,
+            None,
+            Some(Arc::new(Mutex::new(history))),
+            Some(env.exec),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Metrics::new()),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// An order whose constraints don't match its OrderConfig: it routes and
+    /// builds, and the order validator rejects it at eval.
+    fn order_failing_eval(slot: u64) -> Arc<SundaeV4Order> {
+        let order = make_order(token_a(), 10_000_000, token_b(), 1, slot);
+        let mut order = Arc::into_inner(order).unwrap();
+        order.datum.constraints.pop();
+        Arc::new(order)
+    }
+
+    /// An order too poor to leave min-UTxO on its fulfillment: the builder
+    /// refuses it.
+    fn order_failing_build(slot: u64) -> Arc<SundaeV4Order> {
+        let order = make_order(token_a(), 10_000_000, token_b(), 1, slot);
+        let mut order = Arc::into_inner(order).unwrap();
+        order.value.insert(&ada(), BigInt::from(1_600_000i64));
+        Arc::new(order)
+    }
+
+    /// The failing order sorts first and takes every batch down with it. Once
+    /// it is quarantined, the healthy order is scooped by the next cycle, so
+    /// the cycle must ask for one rather than wait for an event.
+    async fn scoops_the_healthy_order_behind(
+        failing: Arc<SundaeV4Order>,
+        is_expected: fn(&Quarantine) -> bool,
+    ) {
+        let healthy = make_order(token_a(), 10_000_000, token_b(), 1, 2);
+        let mut scooper = scooper_with_orders(vec![failing.clone(), healthy.clone()]).await;
+
+        assert!(
+            scooper.run_v4_batch_cycle().await,
+            "a cycle that quarantined an order must run again at once"
+        );
+        assert!(scooper.quarantine.get(&failing.input).is_some_and(is_expected));
+        assert!(!scooper.quarantine.contains_key(&healthy.input));
+
+        assert!(scooper.run_v4_batch_cycle().await);
+        assert_eq!(
+            scooper.v4_chain_tracker.in_flight_order_inputs(),
+            BTreeSet::from([healthy.input.clone()])
+        );
+
+        assert!(
+            !scooper.run_v4_batch_cycle().await,
+            "nothing left to scoop: wait for the next event"
+        );
+    }
+
+    #[tokio::test]
+    async fn eval_failure_does_not_hold_back_the_others() {
+        // The harness publishes the constraint hashes the orders need.
+        let _ = TestEnv::from_blueprint_file(PREVIEW_FIXTURE);
+        scoops_the_healthy_order_behind(order_failing_eval(1), |q| {
+            matches!(q, Quarantine::Temporary { .. })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn build_failure_does_not_hold_back_the_others() {
+        let _ = TestEnv::from_blueprint_file(PREVIEW_FIXTURE);
+        scoops_the_healthy_order_behind(order_failing_build(1), |q| {
+            matches!(q, Quarantine::Permanent { .. })
+        })
+        .await;
     }
 }
